@@ -1,6 +1,6 @@
-CC = clang
-CFLAGS= -O3 -std=gnu17
-LIBS = -lusb-1.0 -lrtlsdr -lpthread -lfftw3f -lcurl -lm
+CC = gcc
+CFLAGS= -O0 -std=gnu17 -g
+LIBS = -lusb-1.0 -lrtlsdr -lpthread -lfftw3f -lm
 
 # Note
 #   gcc is a bit faster that clang on this app

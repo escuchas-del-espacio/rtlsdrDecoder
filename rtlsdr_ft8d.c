@@ -26,12 +26,16 @@
 #include <getopt.h>
 #include <sys/time.h>
 #include <pthread.h>
+#include <fcntl.h>
 #include <assert.h>
 #include <rtl-sdr.h>
 #include <fftw3.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <curl/curl.h>
+#include <errno.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <signal.h>
 
 #include "./rtlsdr_ft8d.h"
 
@@ -279,7 +283,6 @@ static void *decoder(void *arg) {
         LOG(LOG_DEBUG, "Decoder thread -- Decoding completed\n");
         saveSample(rx_state.iSamples[prevBuffer], rx_state.qSamples[prevBuffer]);
         postSpots(n_results);
-        printSpots(n_results);
     }
     return NULL;
 }
@@ -590,78 +593,6 @@ void postSpots(uint32_t n_results) {
 }
 
 
-/* Report on a WebCluster -- Ex. RBN Network */
-void webClusterSpots(uint32_t n_results) {
-    if (rx_options.noreport) {
-        LOG(LOG_DEBUG, "Decoder thread -- Skipping the reporting\n");
-        return;
-    }
-
-    /* No spot to report, simply skip */
-    if (n_results == 0) {
-        return;
-    }
-
-    CURL *curl;
-    CURLcode res;
-    struct curl_httppost* post = NULL;
-    struct curl_httppost* last = NULL;
-
-    char myCall[16];
-    char dxCall[12];
-    char dxFreq[10];
-    char info[100];
-
-    for (uint32_t i = 0; i < n_results; i++) {
-        snprintf(myCall, sizeof(myCall), "%s", dec_options.rcall);
-        snprintf(dxFreq, sizeof(dxFreq), "%8f", (float)(dec_results[i].freq + dec_options.freq) / 1000.0f);
-        snprintf(dxCall, sizeof(dxCall), "%s", dec_results[i].call);
-        snprintf(info, sizeof(info), "M2M FT8 [%s - %s]", dec_options.rloc, dec_results[i].loc);
-
-        curl_global_init(CURL_GLOBAL_ALL);
-        curl_formadd(&post, &last, CURLFORM_COPYNAME, "_mycall", CURLFORM_COPYCONTENTS, myCall, CURLFORM_END);
-        curl_formadd(&post, &last, CURLFORM_COPYNAME, "_dxcall", CURLFORM_COPYCONTENTS, dxCall, CURLFORM_END);
-        curl_formadd(&post, &last, CURLFORM_COPYNAME, "_freq", CURLFORM_COPYCONTENTS, dxFreq, CURLFORM_END);
-        curl_formadd(&post, &last, CURLFORM_COPYNAME, "_info", CURLFORM_COPYCONTENTS, info, CURLFORM_END);
-
-        curl = curl_easy_init();
-        if (curl) {
-            curl_easy_setopt(curl, CURLOPT_URL, "http://mycluster.localhost/sends.php");
-            curl_easy_setopt(curl, CURLOPT_HTTPPOST, post);
-            res = curl_easy_perform(curl);
-
-            if (res != CURLE_OK)
-                fprintf(stderr, "curl_easy_perform() failed: %s\n", curl_easy_strerror(res));
-
-            curl_easy_cleanup(curl);
-            curl_formfree(post);
-        }
-    }
-}
-
-
-void printSpots(uint32_t n_results) {
-    if (n_results == 0) {
-        printf("No spot %04d-%02d-%02d %02d:%02dz\n",
-               rx_state.gtm->tm_year + 1900,
-               rx_state.gtm->tm_mon + 1,
-               rx_state.gtm->tm_mday,
-               rx_state.gtm->tm_hour,
-               rx_state.gtm->tm_min);
-
-        return;
-    }
-
-    printf("  Score     Freq       Call    Loc\n");
-    for (uint32_t i = 0; i < n_results; i++) {
-        printf("     %2d %8d %10s %6s\n",
-               dec_results[i].snr,
-               dec_results[i].freq + dec_options.freq,
-               dec_results[i].call,
-               dec_results[i].loc);
-    }
-}
-
 
 void saveSample(float *iSamples, float *qSamples) {
     if (rx_options.writefile == true) {
@@ -881,8 +812,6 @@ void decodeRecordedFile(char *filename) {
         time ( &unixtime );
         unixtime = unixtime - 120 + 1;
         rx_state.gtm = gmtime( &unixtime );
-
-        printSpots(n_results);
     }
 }
 
@@ -960,8 +889,6 @@ int32_t decoderSelfTest() {
     /* Search & decode the signal */
     ft8_subsystem(iSamples, qSamples, samples_len, dec_results, &n_results);
 
-    printSpots(n_results);
-
     /* Simple consistency check */
     if (strcmp(dec_results[0].call, "K1JT") &&
         strcmp(dec_results[0].loc,  "FN20")) {
@@ -1005,8 +932,108 @@ void usage(FILE *stream, int32_t status) {
     exit(status);
 }
 
+FILE *logFile = NULL;
+int fifo_fd = -1;
+char fifo_name_global[256]; // guardar el nombre del FIFO
+pthread_mutex_t logMutex;
+
+// Inicializar log
+void init_log(const char *filename, const char *fifo_name) {
+    signal(SIGPIPE, SIG_IGN);
+    // Guardar nombre FIFO
+    strncpy(fifo_name_global, fifo_name, sizeof(fifo_name_global)-1);
+    fifo_name_global[sizeof(fifo_name_global)-1] = '\0';
+
+    // Inicializar mutex
+    if (pthread_mutex_init(&logMutex, NULL) != 0) {
+        perror("Error al inicializar mutex");
+        exit(EXIT_FAILURE);
+    }
+
+    // Abrir archivo
+    logFile = fopen(filename, "a");
+    if (!logFile) {
+        perror("Error al abrir archivo de log");
+        pthread_mutex_destroy(&logMutex);
+        exit(EXIT_FAILURE);
+    }
+
+    // Crear FIFO si no existe
+    if (mkfifo(fifo_name, 0666) == -1 && errno != EEXIST) {
+        perror("Error al crear FIFO");
+        fclose(logFile);
+        pthread_mutex_destroy(&logMutex);
+        exit(EXIT_FAILURE);
+    }
+
+    // Intentar abrir FIFO
+    fifo_fd = open(fifo_name, O_WRONLY | O_NONBLOCK);
+    if (fifo_fd == -1 && errno != ENXIO) {
+        perror("Error al abrir FIFO");
+        fclose(logFile);
+        pthread_mutex_destroy(&logMutex);
+        exit(EXIT_FAILURE);
+    }
+}
+
+// Función interna: reconectar FIFO si falla
+static void try_reconnect_fifo() {
+    if (fifo_fd != -1) return; // ya conectado
+
+    fifo_fd = open(fifo_name_global, O_WRONLY | O_NONBLOCK);
+    if (fifo_fd == -1 && errno != ENXIO) {
+        // otro error grave
+        perror("Error al reabrir FIFO");
+        fifo_fd = -1;
+    }
+}
+
+// Escribir mensaje thread-safe a archivo y FIFO
+void log_write(const char *message) {
+    if (!logFile && fifo_fd == -1) return;
+
+    pthread_mutex_lock(&logMutex);
+
+    // Archivo
+    if (logFile) {
+        fputs(message, logFile);
+        fflush(logFile);
+    }
+
+    // FIFO
+    if (fifo_fd != -1) {
+        ssize_t len = strlen(message);
+        ssize_t ret = write(fifo_fd, message, len);
+        if (ret == -1 && errno == EPIPE) {
+            // lector desconectado, cerrar FIFO y reintentar en el futuro
+            close(fifo_fd);
+            fifo_fd = -1;
+        }
+    }
+
+    // Intentar reconectar FIFO si no estaba conectado
+    if (fifo_fd == -1) {
+        try_reconnect_fifo();
+    }
+
+    pthread_mutex_unlock(&logMutex);
+}
+
+// Cerrar log
+void close_log() {
+    if (logFile) {
+        fclose(logFile);
+        logFile = NULL;
+    }
+    if (fifo_fd != -1) {
+        close(fifo_fd);
+        fifo_fd = -1;
+    }
+    pthread_mutex_destroy(&logMutex);
+}
 
 int main(int argc, char **argv) {
+    init_log("log.txt", "log.fifo");
     uint32_t opt;
     char    *short_options = "f:c:l:g:ao:p:u:d:n:i:xtw:r:";
     int32_t  option_index = 0;
@@ -1373,6 +1400,7 @@ int main(int argc, char **argv) {
     pthread_mutex_destroy(&decThread.ready_mutex);
     
     printf("Bye!\n");
+    close_log();
 
     return EXIT_SUCCESS;
 }
@@ -1506,16 +1534,18 @@ void ft8_subsystem(float *iSamples,
             memcpy(&decoded[idx_hash], &message, sizeof(message));
             decoded_hashtable[idx_hash] = &decoded[idx_hash];
 
-            char *strPtr = strtok(message.text, " ");
-            if (!strncmp(strPtr, "CQ", 2)) {  // Only get the CQ messages
-                strPtr = strtok(NULL, " ");   // Move on the Callsign part
-                snprintf(decodes[num_decoded].call, sizeof(decodes[num_decoded].call), "%.12s", strPtr);
-                strPtr = strtok(NULL, " ");   // Move on the Locator part
-                snprintf(decodes[num_decoded].loc, sizeof(decodes[num_decoded].loc), "%.6s", strPtr);
+            char msg_buffer[512]; // Ajusta tamaño según el mensaje máximo esperado
 
-                decodes[num_decoded].freq = (int32_t)freq_hz;
-                decodes[num_decoded].snr  = (int32_t)cand->score;  // UPDATE: it's not true, score != snr
-            }
+            snprintf(msg_buffer, sizeof(msg_buffer),
+                "%ld,%.1d,%.1f,%d,\"%s\"\n",
+                mktime(rx_state.gtm),   // Epoch
+                dec_options.freq,        // Frecuencia absoluta
+                freq_hz,                 // Offset
+                cand->score,             // Score
+                message.text             // Mensaje
+            );
+
+            log_write(msg_buffer);
 
             num_decoded++;
         }
