@@ -37,6 +37,8 @@
 #include <sys/stat.h>
 #include <signal.h>
 
+#include "logging.h"
+
 #include "./rtlsdr_ft8d.h"
 
 #include "./ft8_lib/ft8/constants.h"
@@ -932,108 +934,8 @@ void usage(FILE *stream, int32_t status) {
     exit(status);
 }
 
-FILE *logFile = NULL;
-int fifo_fd = -1;
-char fifo_name_global[256]; // guardar el nombre del FIFO
-pthread_mutex_t logMutex;
-
-// Inicializar log
-void init_log(const char *filename, const char *fifo_name) {
-    signal(SIGPIPE, SIG_IGN);
-    // Guardar nombre FIFO
-    strncpy(fifo_name_global, fifo_name, sizeof(fifo_name_global)-1);
-    fifo_name_global[sizeof(fifo_name_global)-1] = '\0';
-
-    // Inicializar mutex
-    if (pthread_mutex_init(&logMutex, NULL) != 0) {
-        perror("Error al inicializar mutex");
-        exit(EXIT_FAILURE);
-    }
-
-    // Abrir archivo
-    logFile = fopen(filename, "a");
-    if (!logFile) {
-        perror("Error al abrir archivo de log");
-        pthread_mutex_destroy(&logMutex);
-        exit(EXIT_FAILURE);
-    }
-
-    // Crear FIFO si no existe
-    if (mkfifo(fifo_name, 0666) == -1 && errno != EEXIST) {
-        perror("Error al crear FIFO");
-        fclose(logFile);
-        pthread_mutex_destroy(&logMutex);
-        exit(EXIT_FAILURE);
-    }
-
-    // Intentar abrir FIFO
-    fifo_fd = open(fifo_name, O_WRONLY | O_NONBLOCK);
-    if (fifo_fd == -1 && errno != ENXIO) {
-        perror("Error al abrir FIFO");
-        fclose(logFile);
-        pthread_mutex_destroy(&logMutex);
-        exit(EXIT_FAILURE);
-    }
-}
-
-// Función interna: reconectar FIFO si falla
-static void try_reconnect_fifo() {
-    if (fifo_fd != -1) return; // ya conectado
-
-    fifo_fd = open(fifo_name_global, O_WRONLY | O_NONBLOCK);
-    if (fifo_fd == -1 && errno != ENXIO) {
-        // otro error grave
-        perror("Error al reabrir FIFO");
-        fifo_fd = -1;
-    }
-}
-
-// Escribir mensaje thread-safe a archivo y FIFO
-void log_write(const char *message) {
-    if (!logFile && fifo_fd == -1) return;
-
-    pthread_mutex_lock(&logMutex);
-
-    // Archivo
-    if (logFile) {
-        fputs(message, logFile);
-        fflush(logFile);
-    }
-
-    // FIFO
-    if (fifo_fd != -1) {
-        ssize_t len = strlen(message);
-        ssize_t ret = write(fifo_fd, message, len);
-        if (ret == -1 && errno == EPIPE) {
-            // lector desconectado, cerrar FIFO y reintentar en el futuro
-            close(fifo_fd);
-            fifo_fd = -1;
-        }
-    }
-
-    // Intentar reconectar FIFO si no estaba conectado
-    if (fifo_fd == -1) {
-        try_reconnect_fifo();
-    }
-
-    pthread_mutex_unlock(&logMutex);
-}
-
-// Cerrar log
-void close_log() {
-    if (logFile) {
-        fclose(logFile);
-        logFile = NULL;
-    }
-    if (fifo_fd != -1) {
-        close(fifo_fd);
-        fifo_fd = -1;
-    }
-    pthread_mutex_destroy(&logMutex);
-}
-
 int main(int argc, char **argv) {
-    init_log("log.txt", "log.fifo");
+    init_logging("log.txt", "log.fifo");
     uint32_t opt;
     char    *short_options = "f:c:l:g:ao:p:u:d:n:i:xtw:r:";
     int32_t  option_index = 0;
@@ -1400,7 +1302,7 @@ int main(int argc, char **argv) {
     pthread_mutex_destroy(&decThread.ready_mutex);
     
     printf("Bye!\n");
-    close_log();
+    close_logging();
 
     return EXIT_SUCCESS;
 }
@@ -1534,18 +1436,30 @@ void ft8_subsystem(float *iSamples,
             memcpy(&decoded[idx_hash], &message, sizeof(message));
             decoded_hashtable[idx_hash] = &decoded[idx_hash];
 
-            char msg_buffer[512]; // Ajusta tamaño según el mensaje máximo esperado
+            char msg_buffer[512];
 
             snprintf(msg_buffer, sizeof(msg_buffer),
                 "%ld,%.1d,%.1f,%d,\"%s\"\n",
-                mktime(rx_state.gtm),   // Epoch
-                dec_options.freq,        // Frecuencia absoluta
-                freq_hz,                 // Offset
-                cand->score,             // Score
-                message.text             // Mensaje
+                mktime(rx_state.gtm),
+                dec_options.freq,
+                freq_hz,
+                cand->score,
+                message.text
             );
 
-            log_write(msg_buffer);
+            write_log(msg_buffer);
+
+            ft8_binary_data_t binary_data;
+            memset(&binary_data, 0, sizeof(binary_data));
+            
+            binary_data.timestamp = mktime(rx_state.gtm);
+            binary_data.frequency = dec_options.freq;
+            binary_data.freq_offset = freq_hz;
+            binary_data.score = (int16_t)cand->score;
+            strncpy(binary_data.message, message.text, sizeof(binary_data.message)-1);
+            binary_data.message[sizeof(binary_data.message)-1] = '\0';
+            
+            write_fifo_binary(&binary_data, sizeof(binary_data));
 
             num_decoded++;
         }
