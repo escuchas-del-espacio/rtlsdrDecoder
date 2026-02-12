@@ -935,7 +935,7 @@ void usage(FILE *stream, int32_t status) {
 }
 
 int main(int argc, char **argv) {
-    init_logging("log.txt", "log.fifo");
+    init_logging("log.txt", "/ft8_queue");
     uint32_t opt;
     char    *short_options = "f:c:l:g:ao:p:u:d:n:i:xtw:r:";
     int32_t  option_index = 0;
@@ -1459,7 +1459,7 @@ void ft8_subsystem(float *iSamples,
             strncpy(binary_data.message, message.text, sizeof(binary_data.message)-1);
             binary_data.message[sizeof(binary_data.message)-1] = '\0';
             
-            write_fifo_binary(&binary_data, sizeof(binary_data));
+            write_mq_binary(&binary_data, sizeof(binary_data));
 
             num_decoded++;
         }

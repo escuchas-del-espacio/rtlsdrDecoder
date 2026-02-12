@@ -2,9 +2,9 @@
 #define LOGGING_H
 
 // Funciones para logging (texto) y FIFO (binario)
-void init_logging(const char *filename, const char *fifo_name);
+void init_logging(const char *filename, const char *mq_name);
 void write_log(const char *message);
-void write_fifo_binary(const void *data, size_t data_size);
+void write_mq_binary(const void *data, size_t data_size);
 void close_logging(void);
 
 // Estructura para datos binarios (ejemplo)
