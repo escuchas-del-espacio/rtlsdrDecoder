@@ -80,6 +80,9 @@ const char pskreporter_app_version[]  = "rtlsdr-ft8d_v0.3.6";
 
 /* Callback for each buffer received */
 static void rtlsdr_callback(unsigned char *samples, uint32_t samples_count, void *ctx) {
+    if (rx_state.exit_flag)
+        return;
+
     int8_t *sigIn = (int8_t *)samples;
 
     /* CIC buffers/vars */
@@ -1284,22 +1287,26 @@ int main(int argc, char **argv) {
         usleep(100000); /* Give a chance to the other thread to update the nloop counter */
     }
 
-    /* Stop the decoder thread */
+    // Signal threads to terminate
     rx_state.exit_flag = true;
-    safe_cond_signal(&decThread.ready_cond, &decThread.ready_mutex);
 
-    /* Stop the RX and free the blocking function */
+    // Awake decoder thread
+    pthread_mutex_lock(&decThread.ready_mutex);
+    pthread_cond_signal(&decThread.ready_cond);
+    pthread_mutex_unlock(&decThread.ready_mutex);
+
+    // WAIT for threads to finish BEFORE closing the device
+    pthread_join(decThread.thread, NULL);  // Esperar al decoder
+    pthread_join(rxThread, NULL);           // Esperar al rx
+
+    // close the device
     rtlsdr_cancel_async(rtl_device);
     rtlsdr_close(rtl_device);
 
-    /* Free FFTW buffers */
+    // Free FTTW
     freeFFTW();
 
-    /* Wait the thread join (send a signal before to terminate the job) */
-    pthread_join(decThread.thread, NULL);
-    pthread_join(rxThread, NULL);
-
-    /* Destroy the lock/cond/thread */
+    // Destroy mutex and conditions
     pthread_cond_destroy(&decThread.ready_cond);
     pthread_mutex_destroy(&decThread.ready_mutex);
     
