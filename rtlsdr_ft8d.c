@@ -349,6 +349,8 @@ void freeFFTW() {
       fclose(fp_fftw_wisdom_file);
   }
   fftwf_destroy_plan(fft_plan);
+  free(hann);
+  fftwf_cleanup();
 }
 
 
