@@ -603,13 +603,13 @@ void postSpots(uint32_t n_results) {
 
 void saveSample(float *iSamples, float *qSamples) {
     if (rx_options.writefile == true) {
-        char filename[32];
+        char filename[256];
 
         time_t rawtime;
         time(&rawtime);
         struct tm *gtm = gmtime(&rawtime);
 
-        snprintf(filename, sizeof(filename) - 1, "%.8s_%04d-%02d-%02d_%02d-%02d-%02d.iq",
+        snprintf(filename, sizeof(filename) - 1, "%s_%04d-%02d-%02d_%02d-%02d-%02d.iq",
                  rx_options.filename,
                  gtm->tm_year + 1900,
                  gtm->tm_mon + 1,
