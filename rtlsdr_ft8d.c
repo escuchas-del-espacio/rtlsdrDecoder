@@ -940,9 +940,8 @@ void usage(FILE *stream, int32_t status) {
 }
 
 int main(int argc, char **argv) {
-    init_logging("log.txt", "/ft8_queue");
     uint32_t opt;
-    char    *short_options = "f:c:l:g:ao:p:u:d:n:i:xtw:r:";
+    char    *short_options = "f:c:l:g:ao:p:u:d:n:i:xtw:r:k:";
     int32_t  option_index = 0;
     struct option long_options[] = {
         {"help",    no_argument, 0, 0 },
@@ -962,6 +961,8 @@ int main(int argc, char **argv) {
     /* Stop condition setup */
     rx_state.exit_flag   = false;
     uint32_t nLoop = 0;
+
+    bool loggingEnabled = false;
 
     if (argc <= 1)
         usage(stdout, EXIT_SUCCESS);
@@ -1082,10 +1083,19 @@ int main(int argc, char **argv) {
                 rx_options.readfile = true;
                 rx_options.filename = optarg;
                 break;
+            case 'k':
+                init_logging(optarg, "/ft8_queue");
+                loggingEnabled = true;
+                break;
             default:
                 usage(stderr, EXIT_FAILURE);
                 break;
         }
+    }
+
+    if (!loggingEnabled) {
+        fprintf(stderr, "Logging file must be passed with -k.\n");
+        return EXIT_FAILURE;
     }
 
     if (rx_options.dialfreq == 0) {
